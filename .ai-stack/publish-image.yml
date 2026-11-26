@@ -1,0 +1,160 @@
+name: Publish AI Stack candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/ai-stack-ci' &&
+      (github.repository == 'ZeroCoderMax/ollama' ||
+       github.repository == 'ZeroCoderMax/open-webui')
+    runs-on: ${{ vars.AI_STACK_BUILD_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Select reviewed source
+        id: release
+        shell: bash
+        run: |
+          case "${GITHUB_REPOSITORY,,}" in
+            zerocodermax/ollama)
+              version=0.40.17
+              revision=23b94a2daf2cd1fbf6b4dcfbfd3efbaca424b7bf
+              license=MIT
+              ;;
+            zerocodermax/open-webui)
+              version=0.13.4
+              revision=0666e59d26a4d056e0bacee41742486badd71cf8
+              license=LicenseRef-Open-WebUI
+              ;;
+            *) exit 1 ;;
+          esac
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          build_id="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          {
+            echo "revision=$revision"
+            echo "version=$version"
+            echo "license=$license"
+            echo "release=$repository:$version-ai-stack.$build_id"
+            echo "commit=$repository:sha-$revision-$build_id"
+            echo "repository=$repository"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out application source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.release.outputs.revision }}
+          persist-credentials: false
+
+      - name: Build and inspect candidate
+        shell: bash
+        env:
+          REVISION: ${{ steps.release.outputs.revision }}
+          VERSION: ${{ steps.release.outputs.version }}
+          LICENSE_ID: ${{ steps.release.outputs.license }}
+          RELEASE: ${{ steps.release.outputs.release }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test -s LICENSE
+          case "${GITHUB_REPOSITORY,,}" in
+            zerocodermax/ollama)
+              required_gib=80
+              build_args=(--build-arg "GOFLAGS='-ldflags=-w -s \"-X=github.com/ollama/ollama/version.Version=$VERSION\" \"-X=github.com/ollama/ollama/server.mode=release\"'")
+              ;;
+            zerocodermax/open-webui)
+              required_gib=20
+              build_args=(--build-arg USE_OLLAMA=false --build-arg USE_CUDA=false
+                --build-arg USE_SLIM=false --build-arg "BUILD_HASH=$REVISION"
+                --build-arg BUILD_CHANNEL=ai-stack)
+              ;;
+            *) exit 1 ;;
+          esac
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          df -h "$docker_root"
+          available_kib=$(df -Pk "$docker_root" | awk 'NR == 2 { print $4 }')
+          if (( available_kib < required_gib * 1024 * 1024 )); then
+            echo "The Docker filesystem needs at least $required_gib GiB free for this build." >&2
+            exit 1
+          fi
+          {
+            cat Dockerfile
+            printf '\nCOPY LICENSE /usr/local/share/ai-stack/LICENSE\n'
+          } | docker buildx build --file - --load --platform linux/amd64 \
+            --tag "$RELEASE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=$LICENSE_ID" \
+            "${build_args[@]}" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$RELEASE")" = linux/amd64
+
+      - name: Smoke test without a GPU
+        shell: bash
+        env:
+          RELEASE: ${{ steps.release.outputs.release }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          container=$(docker run -d --network none "$RELEASE")
+          trap 'docker logs --tail 100 "$container" || true; docker rm -fv "$container" >/dev/null' EXIT
+          for attempt in {1..90}; do
+            if [[ "${GITHUB_REPOSITORY,,}" == zerocodermax/ollama ]]; then
+              if docker exec "$container" ollama list; then break; fi
+            elif [[ "$(docker inspect --format '{{.State.Health.Status}}' "$container")" == healthy ]]; then
+              break
+            fi
+            test "$attempt" -lt 90
+            sleep 5
+          done
+          docker exec "$container" test -s /usr/local/share/ai-stack/LICENSE
+          if [[ "${GITHUB_REPOSITORY,,}" == zerocodermax/ollama ]]; then
+            docker exec "$container" ollama --version | grep -F "$VERSION"
+            docker exec "$container" sh -ec '
+              test -s /usr/lib/ollama/GO_LICENSE
+              test -d /usr/lib/ollama/cuda_v12
+              test -d /usr/lib/ollama/cuda_v13
+            '
+          else
+            docker exec "$container" sh -ec '! command -v ollama'
+          fi
+
+      - name: Scan candidate
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        with:
+          image: ${{ steps.release.outputs.release }}
+          severity-cutoff: high
+          fail-build: true
+          output-format: table
+
+      - name: Publish and record digest
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.release.outputs.release }}
+          COMMIT_TAG: ${{ steps.release.outputs.commit }}
+          REPOSITORY: ${{ steps.release.outputs.repository }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          docker tag "$RELEASE" "$COMMIT_TAG"
+          docker push "$RELEASE"
+          docker push "$COMMIT_TAG"
+          digest=$(docker buildx imagetools inspect "$RELEASE" | awk '$1 == "Digest:" { print $2 }')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$digest" = "$(docker buildx imagetools inspect "$COMMIT_TAG" | awk '$1 == "Digest:" { print $2 }')"
+          {
+            echo "### Published candidate"
+            printf -- '- Source: `%s`\n' "$REVISION"
+            printf -- '- Release tag: `%s`\n' "$RELEASE"
+            printf -- '- Commit tag: `%s`\n' "$COMMIT_TAG"
+            printf -- '- Digest reference: `%s`\n' "$REPOSITORY@$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
